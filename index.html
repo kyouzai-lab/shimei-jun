@@ -125,6 +125,8 @@
   .lock-box h1 { text-align: center; margin: 0 0 6px; }
   .lock-box .label { margin-top: 4px; }
   .lock-box .btn { margin-bottom: 0; }
+  .rem { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; cursor: pointer; }
+  .rem input { width: 26px; height: 26px; accent-color: var(--blue); flex: none; }
   .pw {
     width: 100%;
     min-height: 54px;
@@ -1210,8 +1212,36 @@
     const base = await crypto.subtle.importKey('raw', te.encode(pass), 'PBKDF2', false, ['deriveKey']);
     return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: ITER, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   }
-  let CK = null;        // 暗号のかぎ（メモリの中だけ）
+  let CK = null;        // 暗号のかぎ（メモリの中だけ。「この iPad をおぼえる」ときは IndexedDB にも）
   let SALT = null;
+  let REM = false;      // この端末をおぼえている（合言葉をきかない）
+
+  // ---- この端末をおぼえる ----
+  // かぎ（取り出せない CryptoKey）を IndexedDB に置く。合言葉そのものは保存しない
+  function idb() {
+    return new Promise((ok, ng) => {
+      const r = indexedDB.open('shimei-jun', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('k');
+      r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error);
+    });
+  }
+  async function idbDo(fn) {
+    const db = await idb();
+    try {
+      return await new Promise((ok, ng) => {
+        const tx = db.transaction('k', 'readwrite'); const st = tx.objectStore('k');
+        const r = fn(st); tx.oncomplete = () => ok(r && r.result); tx.onerror = () => ng(tx.error);
+      });
+    } finally { db.close(); }
+  }
+  const remGet = () => idbDo(st => st.get('ck')).catch(() => null);
+  const remSet = (key) => idbDo(st => st.put(key, 'ck')).then(() => true).catch(() => false);
+  const remDel = () => idbDo(st => st.delete('ck')).catch(() => {});
+  const remRow = () => `<label class="rem"><input type="checkbox" id="remChk" checked> この iPad では、次から合言葉をきかない</label>`;
+  async function applyRem() {
+    const c = $('remChk');
+    if (c && c.checked) REM = await remSet(CK); else { REM = false; await remDel(); }
+  }
   function readRec() {
     try { const v = JSON.parse(localStorage.getItem(KEY) || 'null'); return v && v.salt && v.iv && v.ct ? v : null; } catch (e) { return null; }
   }
@@ -1681,7 +1711,10 @@
   // ---- モード ----
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
     if (mode === 'check' && t.dataset.mode !== 'check') {
-      // 当てていく画面（子どもに見せる画面）から先生の画面へは合言葉が必要
+      // 当てていく画面（子どもに見せる画面）から先生の画面へは合言葉が必要（この iPad をおぼえているときは確認だけ）
+      if (REM) return ask('先生の画面にもどりますか？', () => {
+        mode = t.dataset.mode; cur = 0; focus = -1; render();
+      }, 'もどる', 'btn-blue');
       return ask('先生の画面にもどりますか？<br><span style="font-size:15px;color:var(--ink-soft)">合言葉を入れるともどります。</span>', () => { mode = t.dataset.mode; cur = 0; focus = -1; lock(); }, 'もどる', 'btn-blue');
     }
     mode = t.dataset.mode;
@@ -1704,7 +1737,12 @@
   }
 
   // ================= ロック・合言葉 =================
-  $('lockBtn').addEventListener('click', () => lock());
+  $('lockBtn').addEventListener('click', () => {
+    if (!REM) return lock();
+    ask('ロックしますか？<br><span style="font-size:15px;color:var(--ink-soft)">この iPad で合言葉をきかない設定をやめます。次からは合言葉を入れて開きます。</span>', async () => {
+      REM = false; await remDel(); lock();
+    }, 'ロックする', 'btn-blue');
+  });
   async function lock() {
     await flush();
     CK = null; SALT = null;
@@ -1742,6 +1780,7 @@
         ${plain ? '<p class="hint">前に入れた名簿や順番は、この合言葉で暗号化して<b>そのまま引きつぎます</b>。</p>' : ''}
         <span class="label">合言葉（${MIN_PW}文字以上）</span><input class="pw" id="pw1" type="password" autocomplete="new-password" enterkeyhint="next">
         <span class="label">もう一度</span><input class="pw" id="pw2" type="password" autocomplete="new-password" enterkeyhint="done">
+        ${remRow()}
         <p class="msg" id="lmsg">${esc(msg)}</p>
         <button class="btn btn-blue btn-big" id="mkBtn">決めて始める</button>
         <p class="hint" style="font-size:13px">合言葉を忘れると、だれにも開けられません（そのかわり安全です）。忘れたときは全部消して最初からになります。</p>`;
@@ -1756,6 +1795,7 @@
           await flush();
           if (!saveOK || !readRec()) throw new Error('save');
           dropPlain();                          // 暗号化して保存できたら、平文のほうは消す
+          await applyRem();
           opened = true;
           showApp(true);
         } catch (e) {
@@ -1772,6 +1812,7 @@
     }
     box.innerHTML = `<h1>あてる順</h1>
       <span class="label">合言葉</span><input class="pw" id="pw" type="password" autocomplete="current-password" enterkeyhint="go">
+      ${remRow()}
       <p class="msg" id="lmsg">${esc(msg)}</p>
       <button class="btn btn-blue btn-big" id="openBtn">ひらく</button>
       <button class="linkbtn" id="forgot">合言葉を忘れたとき</button>`;
@@ -1789,6 +1830,7 @@
         try { localStorage.removeItem(FAIL); } catch (e) {}
         SALT = salt; CK = key; S = normalize(v);
         dropPlain();                            // 平文が残っていたら消す
+        await applyRem();
         const first = !opened; opened = true;
         showApp(first);
       } catch (e) {
@@ -1808,7 +1850,7 @@
     $('forgot').onclick = () => ask('全部消して最初からにしますか？<br><span style="font-size:15px;color:var(--ink-soft)">合言葉がわからないと、保存してある名簿・席・当てる順・メモは開けません。全部消して、新しい合言葉から始めます。もとにはもどせません。</span>', () => {
       ask('本当に消しますか？<br><span style="font-size:15px;color:var(--ink-soft)">この iPad の「あてる順」のデータがすべて消えます。</span>', () => {
         try { localStorage.removeItem(KEY); localStorage.removeItem(FAIL); } catch (e) {}
-        dropPlain();
+        dropPlain(); REM = false; remDel();
         opened = false;
         showLock();
       });
@@ -1818,7 +1860,25 @@
 
   if (!window.crypto || !crypto.subtle) {
     $('lockBox').innerHTML = '<h1>あてる順</h1><p class="msg">この開き方では暗号化が使えません。https のページ（教材ラボ）から開いてください。</p>';
-  } else showLock();
+  } else autoOpen();
+
+  // この iPad をおぼえていれば、合言葉なしで開く
+  async function autoOpen() {
+    const rec = readRec();
+    const key = rec && window.indexedDB ? await remGet() : null;
+    if (rec && key) {
+      try {
+        const salt = unb64(rec.salt);
+        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv) }, key, unb64(rec.ct));
+        const v = JSON.parse(td.decode(pt));
+        SALT = salt; CK = key; REM = true; S = normalize(v);
+        dropPlain();
+        opened = true;
+        return showApp(true);
+      } catch (e) { await remDel(); }        // 合わなくなったかぎは捨てて、合言葉で開く
+    }
+    showLock();
+  }
 })();
 </script>
 </body>
