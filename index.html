@@ -822,6 +822,19 @@
   .modal-btns .btn { flex: 1; font-size: 18px; }
   .btn-cancel { background: var(--paper-2); color: var(--ink-soft); }
   .btn-danger { background: var(--pink); color: #fff; }
+  /* 長おしで決めるボタン（子どもがタップしただけでは先生の画面にもどらないように） */
+  .btn.hold { position: relative; overflow: hidden; isolation: isolate; -webkit-touch-callout: none; }
+  .btn.hold::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: rgba(0, 0, 0, .28);
+    transform: scaleX(0);
+    transform-origin: left;
+    pointer-events: none;
+  }
+  .btn.hold.holding::before { transform: scaleX(1); transition: transform var(--hold, 1200ms) linear; }
 
   /* 出席番号えらび */
   .picker-box { width: min(720px, 100%); }
@@ -1697,15 +1710,35 @@
 
   // ---- 確認ダイアログ ----
   let onOk = null;
-  function ask(msg, fn, okLabel = '消す', okCls = 'btn-danger') {
+  let holdOk = false;     // true のときは、右のボタンを長おししたときだけ進む（タップでは進まない）
+  let holdT = 0;
+  let holdSkip = false;   // 長おしで決めたあと、指をはなしたときのタップを1回だけ見のがす
+  const HOLD_MS = 1200;
+  $('okBtn').style.setProperty('--hold', HOLD_MS + 'ms');
+  function ask(msg, fn, okLabel = '消す', okCls = 'btn-danger', hold = false) {
+    holdEnd();
     $('confirmMsg').innerHTML = msg;
     $('okBtn').textContent = okLabel;
-    $('okBtn').className = 'btn ' + okCls;
-    onOk = fn;
+    $('okBtn').className = 'btn ' + okCls + (hold ? ' hold' : '');
+    onOk = fn; holdOk = hold; holdSkip = false;
     $('confirm').classList.remove('hidden');
   }
-  $('cancelBtn').addEventListener('click', () => { onOk = null; $('confirm').classList.add('hidden'); });
-  $('okBtn').addEventListener('click', () => { const f = onOk; onOk = null; $('confirm').classList.add('hidden'); if (f) f(); });
+  function holdEnd() { clearTimeout(holdT); holdT = 0; $('okBtn').classList.remove('holding'); }
+  function okGo() { const f = onOk; onOk = null; holdOk = false; $('confirm').classList.add('hidden'); if (f) f(); }
+  $('cancelBtn').addEventListener('click', () => { holdEnd(); onOk = null; holdOk = false; $('confirm').classList.add('hidden'); });
+  $('okBtn').addEventListener('click', () => {
+    if (holdSkip) { holdSkip = false; return; }
+    if (!holdOk) okGo();
+  });
+  $('okBtn').addEventListener('pointerdown', () => {
+    holdSkip = false;
+    if (!holdOk) return;
+    holdEnd();
+    $('okBtn').classList.add('holding');
+    holdT = setTimeout(() => { holdEnd(); okGo(); holdSkip = true; }, HOLD_MS);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('okBtn').addEventListener(ev, holdEnd));
+  $('okBtn').addEventListener('contextmenu', (e) => { if (holdOk) e.preventDefault(); });
 
   $('resetBtn').addEventListener('click', () => ask('決めた順番とメモを<br>全部消しますか？', () => {
     S.order = []; focus = -1; save(); render();
@@ -1790,10 +1823,10 @@
   // ---- モード ----
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
     if (mode === 'check' && t.dataset.mode !== 'check') {
-      // 当てていく画面（子どもに見せる画面）から先生の画面へは合言葉が必要（この iPad をおぼえているときは確認だけ）
-      if (REM) return ask('先生の画面にもどりますか？', () => {
+      // 当てていく画面（子どもに見せる画面）から先生の画面へは合言葉が必要（この iPad をおぼえているときは「もどる」の長おし）
+      if (REM) return ask('先生の画面にもどりますか？<br><span style="font-size:15px;color:var(--ink-soft)">「もどる」を長おしすると もどります。</span>', () => {
         mode = t.dataset.mode; cur = 0; focus = -1; render();
-      }, 'もどる', 'btn-blue');
+      }, 'もどる（長おし）', 'btn-blue', true);
       return ask('先生の画面にもどりますか？<br><span style="font-size:15px;color:var(--ink-soft)">合言葉を入れるともどります。</span>', () => { mode = t.dataset.mode; cur = 0; focus = -1; lock(); }, 'もどる', 'btn-blue');
     }
     mode = t.dataset.mode;
