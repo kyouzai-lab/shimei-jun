@@ -474,6 +474,9 @@
   .toggle.on { background: var(--yellow-soft); }
   .toggle.on .box { background: var(--ink); color: var(--yellow); }
   .lay-note { font-size: 13px; color: var(--ink-soft); font-weight: 500; line-height: 1.6; margin: 0; }
+  /* バックアップ（書き出す・読みこむ） */
+  .bk-link { flex: none; margin-top: -6px; padding: 4px 6px; }
+  .bk-file { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 
   /* 教卓（よこに上下反対ボタン） */
   .kyou-row {
@@ -954,6 +957,8 @@
 <div class="lock" id="lock">
   <div class="lock-box" id="lockBox"></div>
 </div>
+<!-- バックアップのファイルをえらぶ（合言葉の画面からも使うので外に置く） -->
+<input type="file" id="bkFile" accept=".json,application/json" class="bk-file" tabindex="-1" aria-hidden="true">
 
 <div class="app hidden" id="app">
   <header>
@@ -1012,6 +1017,7 @@
         </div>
       </div>
       <button class="btn btn-sm btn-red btn-wide" id="clearSeatsBtn">席の番号を全部外す</button>
+      <button class="linkbtn bk-link" id="bkBtn">バックアップ（書き出す・読みこむ）</button>
     </aside>
 
     <!-- 2 順番を決める -->
@@ -1708,6 +1714,79 @@
     S.seats = Array(nSeats()).fill(null); lastNo = 0; save(); render();
   }));
 
+  // ================= バックアップ（書き出す・読みこむ） =================
+  // 書き出すのは、保存してある暗号のままのデータ。合言葉がないと開けない（合言葉・かぎはファイルに入らない）
+  const BK_AT = 'shimei-jun:bk';             // さいごに書き出した日だけ（名前などは入らない）
+  const ymd = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+  function bkLastText() {
+    let t = ''; try { t = localStorage.getItem(BK_AT) || ''; } catch (e) {}
+    return t ? `さいごに書き出した日：${esc(t)}` : 'まだ書き出していません';
+  }
+  const tell = (msg) => ask(msg, null, 'OK', 'btn-blue');
+  async function bkOut() {
+    await flush();
+    const rec = readRec();
+    if (!rec || !saveOK) return tell('書き出せませんでした。<br><span style="font-size:15px;color:var(--ink-soft)">保存がうまくいっていません。iPad の空きを確認してください。</span>');
+    const name = `あてる順_バックアップ_${ymd()}.json`;
+    const text = JSON.stringify({ app: 'shimei-jun', v: 1, at: ymd(), rec });
+    let done = false;
+    // iPad は「共有」から「ファイルに保存」。使えなければダウンロード
+    try {
+      const file = new File([text], name, { type: 'application/json' });
+      if (navigator.maxTouchPoints > 1 && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file] });
+        done = true;
+      }
+    } catch (e) { if (e && e.name === 'AbortError') return; }   // 自分でやめたとき
+    if (!done) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    try { localStorage.setItem(BK_AT, ymd()); } catch (e) {}
+    tell('バックアップのファイルを作りました。<br><span style="font-size:15px;color:var(--ink-soft)">中身は暗号のままです。読みこむときは、<b>今の合言葉</b>がいります（合言葉はファイルに入っていません）。</span>');
+  }
+  // ファイルをえらぶ → 中身が「あてる順」の暗号データの形かをたしかめてから fn にわたす
+  let bkThen = null;
+  function bkPick(fn) { bkThen = fn; const f = $('bkFile'); f.value = ''; f.click(); }
+  $('bkFile').addEventListener('change', async () => {
+    const file = $('bkFile').files[0]; if (!file) return;
+    const b64ok = (s, n) => typeof s === 'string' && s.length >= n && /^[A-Za-z0-9+/]+=*$/.test(s);
+    let rec = null;
+    try {
+      if (file.size > 3000000) throw new Error('big');
+      const v = JSON.parse(await file.text());
+      const r = v && v.app === 'shimei-jun' && v.rec;
+      if (r && b64ok(r.salt, 16) && b64ok(r.iv, 12) && b64ok(r.ct, 16)) rec = { v: 1, salt: r.salt, iv: r.iv, ct: r.ct };
+    } catch (e) {}
+    const fn = bkThen; bkThen = null;
+    if (fn) fn(rec);
+  });
+  // 読みこんだ暗号データに入れかえる。今の中身で上書き保存しないように、先にかぎを捨てる
+  async function bkApply(rec) {
+    clearTimeout(saveTimer); await saving;
+    CK = null; SALT = null;
+    try { localStorage.setItem(KEY, JSON.stringify(rec)); } catch (e) { return false; }
+    REM = false; await remDel();
+    return true;
+  }
+  const BK_BAD = 'このファイルは読みこめません。<br><span style="font-size:15px;color:var(--ink-soft)">「あてる順」で書き出したファイルをえらんでください。</span>';
+  const BK_DONE = '読みこみました。書き出したときの合言葉でひらいてください。';
+  const bkIn = () => bkPick((rec) => {
+    if (!rec) return tell(BK_BAD);
+    ask('ファイルの中身に入れかえますか？<br><span style="font-size:15px;color:var(--ink-soft)">今の名簿・席・順番・メモは消えます。ひらくには、書き出したときの合言葉がいります。</span>', async () => {
+      if (!(await bkApply(rec))) return tell('保存できませんでした。<br><span style="font-size:15px;color:var(--ink-soft)">iPad の空きを確認してください。</span>');
+      await lock();
+      const m = $('lmsg'); if (m) m.textContent = BK_DONE;
+    }, '入れかえる', 'btn-blue');
+  });
+  $('bkBtn').addEventListener('click', () => {
+    ask(`バックアップ<br><span style="font-size:15px;color:var(--ink-soft)">名簿・席・順番・メモを、暗号のままファイルにします。iPad を替えたときや、データが消えたときに読みこんでもどせます。<br>${bkLastText()}</span><br><button class="linkbtn" id="bkInBtn">ファイルから読みこむ</button>`, bkOut, '書き出す', 'btn-blue');
+    $('bkInBtn').onclick = () => { onOk = null; $('confirm').classList.add('hidden'); bkIn(); };
+  });
+
   // ---- モード ----
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
     if (mode === 'check' && t.dataset.mode !== 'check') {
@@ -1783,7 +1862,14 @@
         ${remRow()}
         <p class="msg" id="lmsg">${esc(msg)}</p>
         <button class="btn btn-blue btn-big" id="mkBtn">決めて始める</button>
-        <p class="hint" style="font-size:13px">合言葉を忘れると、だれにも開けられません（そのかわり安全です）。忘れたときは全部消して最初からになります。</p>`;
+        <p class="hint" style="font-size:13px">合言葉を忘れると、だれにも開けられません（そのかわり安全です）。忘れたときは全部消して最初からになります。</p>
+        <button class="linkbtn" id="bkInLock">書き出したファイルから もどす</button>`;
+      $('bkInLock').onclick = () => bkPick(async (rec) => {
+        if (!rec) return ($('lmsg').textContent = 'このファイルは読みこめません（「あてる順」で書き出したファイルをえらんでください）');
+        if (!(await bkApply(rec))) return ($('lmsg').textContent = '保存できませんでした（iPad の空きを確認してください）');
+        opened = false;
+        showLock(BK_DONE);
+      });
       const go = async () => {
         const a = $('pw1').value, b = $('pw2').value;
         if (a.length < MIN_PW) return ($('lmsg').textContent = `${MIN_PW}文字以上にしてください`);
